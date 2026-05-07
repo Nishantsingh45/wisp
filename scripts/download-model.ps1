@@ -10,9 +10,10 @@ $ModelsDir = Join-Path $ProjectRoot "models"
 $ModelFile = Join-Path $ModelsDir "ggml-small-q5_1.bin"
 $ModelUrl  = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
 
-# Expected SHA-256 from the HuggingFace upstream (as of late 2024). If HF reuploads, update this.
-# To regenerate: (Get-FileHash .\models\ggml-small-q5_1.bin -Algorithm SHA256).Hash.ToLower()
-$ExpectedSha = "fcc1163481f4a47ad6b9f1bff1b9a2dca21b3937b3a17e5b0b0e9c8b8e20a30e"
+# Expected SHA-256 from the HuggingFace upstream. If HF reuploads (they do, occasionally,
+# when the ggml format is bumped), update this. To regenerate after verifying the file:
+#   (Get-FileHash .\models\ggml-small-q5_1.bin -Algorithm SHA256).Hash.ToLower()
+$ExpectedSha = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
 
 if (-not (Test-Path $ModelsDir)) {
     New-Item -ItemType Directory -Path $ModelsDir | Out-Null
