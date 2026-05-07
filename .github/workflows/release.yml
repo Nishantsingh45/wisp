@@ -1,0 +1,132 @@
+name: Release
+
+# Builds a portable Windows zip (wisp.exe + model + LICENSE + README) and
+# uploads it to a new GitHub Release whenever a v* tag is pushed.
+#
+# To cut a release:
+#   git tag v0.1.0
+#   git push origin v0.1.0
+# That triggers this workflow, which produces wisp-v0.1.0-windows-x64.zip and
+# attaches it to the auto-created GitHub Release.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # Also let maintainers trigger a build manually (without making a Release)
+  # to verify the workflow before tagging.
+  workflow_dispatch:
+
+permissions:
+  # Required for softprops/action-gh-release to create the Release.
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+
+    env:
+      # Short target dir — whisper.cpp's nested Vulkan shader-gen sub-build
+      # blows past Windows MAX_PATH otherwise. Same trick we use locally.
+      CARGO_TARGET_DIR: 'C:\b'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Differentiate from PR / push caches.
+          shared-key: release-windows-vulkan
+          # Cache the alternate target dir we set above.
+          workspaces: '. -> C:\b'
+
+      - name: Install Vulkan SDK
+        # Pinned to a specific version + a known third-party action.
+        # Review: https://github.com/humbletim/install-vulkan-sdk
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.3.290.0
+          cache: true
+
+      - name: Build release (vulkan)
+        run: cargo build --release --features vulkan
+
+      - name: Download model
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File .\scripts\download-model.ps1
+
+      - name: Stage release directory
+        id: stage
+        shell: pwsh
+        run: |
+          # Use the tag name when this is a tag-triggered run, otherwise
+          # synthesize one for workflow_dispatch dry runs.
+          $version = if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $env:GITHUB_REF -replace '^refs/tags/',''
+          } else {
+            "dev-$($env:GITHUB_SHA.Substring(0,7))"
+          }
+          $stage = "wisp-$version-windows-x64"
+
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          New-Item -ItemType Directory -Path "$stage\models" -Force | Out-Null
+
+          Copy-Item "C:\b\release\wisp.exe" -Destination "$stage\wisp.exe"
+          Copy-Item "models\ggml-small-q5_1.bin" -Destination "$stage\models\ggml-small-q5_1.bin"
+          Copy-Item "LICENSE" -Destination "$stage\LICENSE"
+          Copy-Item "README.md" -Destination "$stage\README.md"
+
+          # End-user quickstart: a tiny TXT file that's friendlier than the
+          # full README for someone who just unzipped this.
+          @'
+          Wisp — local dictation for Windows
+          ===================================
+
+          Quickstart:
+            1. Double-click wisp.exe
+            2. The tray icon (bottom-right of taskbar) means it's running
+            3. Hold Ctrl + ` (Ctrl + backquote) and speak into your mic
+            4. Release the keys — your transcript pastes into the focused app
+            5. To quit: right-click the tray icon and choose Quit
+
+          Configuration is at %APPDATA%\wisp\config\config.toml after first run.
+          Logs are at %LOCALAPPDATA%\wisp\data\wisp.log.
+          See README.md (in this folder) for full docs.
+
+          License: MIT (see LICENSE)
+          '@ | Set-Content -Encoding utf8 -Path "$stage\QUICKSTART.txt"
+
+          # Zip the staging directory and emit its path as a step output.
+          $zipPath = "$stage.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          "ZIP_PATH=$zipPath"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ZIP_NAME=$zipPath"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "VERSION=$version"       | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Staged release at $zipPath"
+          Get-ChildItem $stage -Recurse | Select-Object FullName, Length
+
+      # Upload the zip as a workflow artifact regardless of how this was
+      # triggered. workflow_dispatch runs use this for verification without
+      # creating a Release.
+      - name: Upload zip as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.ZIP_NAME }}
+          path: ${{ steps.stage.outputs.ZIP_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # Only when triggered by a tag push: attach the zip to a GitHub Release.
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.stage.outputs.ZIP_PATH }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true

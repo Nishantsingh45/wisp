@@ -1,0 +1,20 @@
+# Rust build output
+/target
+
+# Whisper model weights — too big for git, fetched via scripts/download-model.ps1
+/models/*.bin
+
+# IDE / editor
+.vscode/
+.idea/
+
+# Claude Code session config (local-only — contains per-session tool permissions)
+.claude/
+
+# Build/release artifacts (produced by release.yml or local packaging)
+/dist
+*.log
+
+# Internal design notes — kept locally for reference, not part of the OSS
+# distribution. The README is the user-facing source of truth.
+RUST_REWRITE_PLAN.md
