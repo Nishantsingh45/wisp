@@ -3,6 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-blue.svg)](#status)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
+[![Downloads](https://img.shields.io/github/downloads/Nishantsingh45/wisp/total)](https://github.com/Nishantsingh45/wisp/releases)
 
 A lightweight, native-Rust local dictation tool for Windows. Push-to-talk a
 hotkey, speak, release — your transcript is pasted into whichever app you're
@@ -493,6 +494,10 @@ them too:
 - The Rust audio + windowing crates: `cpal`, `tao`, `tray-icon`,
   `global-hotkey`, `softbuffer`, `tiny-skia`, and many others (see
   `Cargo.toml`).
+
+## Downloads
+
+![Total downloads over time](https://raw.githubusercontent.com/Nishantsingh45/wisp/stats/downloads.svg)
 
 ## License
 
