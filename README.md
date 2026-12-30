@@ -30,7 +30,7 @@ app around it, talking to Windows directly, to keep everything else as small as 
 |---|---|---|
 | Text appears | after you release | **while you speak** |
 | Wait after release, 4 to 15 s of English | 2.5 to 5 s | **0.4 to 0.8 s** |
-| Download | 199 MB | **65 MB** |
+| Download | 199 MB | **68 MB** |
 | Memory, idle | about 50 MB | **under 3 MB** |
 | Memory, peak | about 690 MB | **90 to 125 MB** |
 | Wrong words, English | 7.0% | 7.0% |
