@@ -1,13 +1,13 @@
-//! Shared library code for the Wisp binary and the `transcribe` example.
-//! Exposes the audio pipeline, inference engines, configuration, state
-//! management, and OS injection helpers.
+//! Wisp: hold a hotkey, speak, release; the text is pasted. TinyASR recognizes the audio while it is spoken.
 
+pub mod audio;
+pub mod autostart;
 pub mod config;
 pub mod engine;
+pub mod hotkey;
 pub mod icons;
 pub mod inject;
-pub mod metrics;
-pub mod overlay;
-pub mod pipeline;
-pub mod recorder;
-pub mod state;
+pub mod log;
+pub mod mem;
+pub mod wav;
+pub mod words;

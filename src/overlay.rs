@@ -1,239 +1,203 @@
-//! Minimal dictation indicator. A thin horizontal strip with a single sliding
-//! highlight that's visible while the user is recording or whisper is
-//! processing the buffer:
-//!   - Listening (recording)  → red highlight
-//!   - Transcribing (processing) → blue highlight
-//!   - Idle / Done / Error → hidden
-//! The transition red → blue → hidden lets the user know "still working" vs
-//! "done" without a separate icon or text label. No borders, no shadows, no
-//! glyphs — just the strip.
+//! The caption at the bottom of the screen: a colored dot and the text recognized so far. It never takes focus or
+//! clicks.
 
-use std::{
-    num::NonZeroU32,
-    sync::{atomic::AtomicU32, Arc},
-    time::Instant,
+use std::ptr;
+
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    UI::{
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        WindowsAndMessaging::*,
+    },
 };
 
-use anyhow::{Context, Result};
-use parking_lot::Mutex;
-use tao::{
-    dpi::{PhysicalPosition, PhysicalSize},
-    event_loop::EventLoopWindowTarget,
-    platform::windows::WindowBuilderExtWindows,
-    window::{Window, WindowBuilder},
-};
-use tiny_skia::{Color, Paint, Pixmap, PremultipliedColorU8, Rect, Transform};
+use wisp_lib::icons::TrayStatus;
 
-const WIDTH: u32 = 180;
-const HEIGHT: u32 = 3;
-const BOTTOM_MARGIN: i32 = 80;
-const HIGHLIGHT_W: f32 = 70.0;
-const LISTENING_HZ: f32 = 1.0;
-const TRANSCRIBING_HZ: f32 = 0.65;
-
-#[derive(Debug, Clone)]
-pub enum OverlayState {
-    Idle,
-    Listening { started: Instant },
-    /// Kept for API compatibility with the worker; renders as hidden.
-    Transcribing { started: Instant },
-    /// Kept for API compatibility with the worker; renders as hidden.
-    Done { text: String, shown_at: Instant },
-    /// Kept for API compatibility with the worker; renders as hidden.
-    Error { message: String, shown_at: Instant },
-}
+const LINES: i32 = 2;
+const BACKGROUND: COLORREF = 0x0026_201E;
+const TEXT: COLORREF = 0x00F2_F0F0;
 
 pub struct Overlay {
-    window: Arc<Window>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
-    pixmap: Pixmap,
-    /// Kept on the API surface so callers (recorder hookup) compile, but the
-    /// minimal strip ignores live mic level — its motion is purely time-based.
-    audio_level: Option<Arc<AtomicU32>>,
-    pub state: Arc<Mutex<OverlayState>>,
-    visible: bool,
+    pub hwnd: HWND,
+    dpi: i32,
+    font: HFONT,
+    text: Vec<u16>,
+    status: TrayStatus,
 }
 
 impl Overlay {
-    pub fn new<T>(event_loop: &EventLoopWindowTarget<T>) -> Result<Self> {
-        let window = WindowBuilder::new()
-            .with_title("Wisp")
-            .with_inner_size(PhysicalSize::new(WIDTH, HEIGHT))
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_always_on_top(true)
-            .with_transparent(true)
-            .with_skip_taskbar(true)
-            .with_visible(false)
-            .build(event_loop)
-            .context("failed to build overlay window")?;
-
-        let window = Arc::new(window);
-
-        let context = softbuffer::Context::new(Arc::clone(&window))
-            .map_err(|e| anyhow::anyhow!("softbuffer context init: {}", e))?;
-        let mut surface = softbuffer::Surface::new(&context, Arc::clone(&window))
-            .map_err(|e| anyhow::anyhow!("softbuffer surface init: {}", e))?;
-        surface
-            .resize(
-                NonZeroU32::new(WIDTH).unwrap(),
-                NonZeroU32::new(HEIGHT).unwrap(),
-            )
-            .map_err(|e| anyhow::anyhow!("softbuffer resize: {}", e))?;
-
-        let pixmap = Pixmap::new(WIDTH, HEIGHT).context("alloc pixmap")?;
-
-        let overlay = Self {
-            window,
-            surface,
-            pixmap,
-            audio_level: None,
-            state: Arc::new(Mutex::new(OverlayState::Idle)),
-            visible: false,
+    pub fn new(class: *const u16, instance: HINSTANCE) -> Overlay {
+        // SAFETY: `class` is a registered, null-terminated class name.
+        let hwnd = unsafe {
+            let h = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                class,
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            );
+            SetLayeredWindowAttributes(h, 0, 236, LWA_ALPHA);
+            let round = DWMWCP_ROUND; // Windows 11; ignored on 10
+            DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, ptr::addr_of!(round).cast(), 4);
+            h
         };
-        overlay.position_bottom_center();
-        Ok(overlay)
+        Overlay { hwnd, dpi: 0, font: ptr::null_mut(), text: Vec::new(), status: TrayStatus::Idle }
     }
 
-    pub fn set_audio_level(&mut self, handle: Arc<AtomicU32>) {
-        self.audio_level = Some(handle);
+    fn px(&self, v: i32) -> i32 {
+        v * self.dpi / 96
     }
 
-    pub fn set_state(&mut self, state: OverlayState) {
-        // Strip is visible during the two "working" states (recording and
-        // processing). Idle / Done / Error all hide it — the user sees the
-        // pasted transcript appear, which is the "done" signal.
-        let want_visible = matches!(
-            state,
-            OverlayState::Listening { .. } | OverlayState::Transcribing { .. }
-        );
-        *self.state.lock() = state;
-        if want_visible != self.visible {
-            self.window.set_visible(want_visible);
-            self.visible = want_visible;
-            if want_visible {
-                // Re-anchor on each show so monitor changes don't strand it.
-                self.position_bottom_center();
-            }
-        }
-        if want_visible {
-            self.window.request_redraw();
-        }
-    }
-
-    fn position_bottom_center(&self) {
-        let Some(monitor) = self.window.primary_monitor() else {
-            return;
-        };
-        let mon_size = monitor.size();
-        let mon_pos = monitor.position();
-        let x = mon_pos.x + (mon_size.width as i32 - WIDTH as i32) / 2;
-        let y = mon_pos.y + mon_size.height as i32 - HEIGHT as i32 - BOTTOM_MARGIN;
-        self.window
-            .set_outer_position(PhysicalPosition::new(x, y));
-    }
-
-    /// Returns true if a redraw is needed (i.e., we're animating).
-    pub fn tick(&mut self) -> bool {
-        // Done / Error are transient signals from the worker — fold them back
-        // to Idle so the next hotkey press starts cleanly. Transcribing is
-        // NOT folded; it stays visible (with the blue highlight) until the
-        // worker explicitly transitions us to Done.
-        let next = {
-            let s = self.state.lock();
-            match &*s {
-                OverlayState::Done { .. } | OverlayState::Error { .. } => {
-                    Some(OverlayState::Idle)
+    /// Show on the monitor of the window being dictated into.
+    pub fn show(&mut self, status: TrayStatus, text: &str) {
+        // SAFETY: handles are checked by the calls; the structs are valid for them.
+        unsafe {
+            let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+            GetMonitorInfoW(mon, &mut mi);
+            let (mut dx, mut dy) = (96, 96);
+            GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            if self.dpi != dx as i32 {
+                self.dpi = dx as i32;
+                if !self.font.is_null() {
+                    DeleteObject(self.font);
                 }
-                _ => None,
+                // Nirmala UI has the Indian scripts; Segoe UI, for everything else, is its Latin twin
+                let face: Vec<u16> = "Nirmala UI\0".encode_utf16().collect();
+                self.font = CreateFontW(-self.px(17), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, u32::from(DEFAULT_CHARSET), 0, 0, u32::from(CLEARTYPE_QUALITY), 0, face.as_ptr());
             }
-        };
-        if let Some(s) = next {
-            self.set_state(s);
+            let r = mi.rcWork;
+            let w = self.px(620).min(r.right - r.left);
+            let h = self.px(24 * LINES + 20);
+            SetWindowPos(self.hwnd, HWND_TOPMOST, (r.left + r.right - w) / 2, r.bottom - h - self.px(40), w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-        self.visible
+        self.update(status, text);
     }
 
-    pub fn paint(&mut self) -> Result<()> {
-        if !self.visible {
-            return Ok(());
-        }
-        // Pull start time + per-state colour together so the lock is dropped
-        // before any drawing.
-        let (started, hz, highlight_color) = match &*self.state.lock() {
-            OverlayState::Listening { started } => (
-                *started,
-                LISTENING_HZ,
-                Color::from_rgba8(232, 76, 76, 245), // red
-            ),
-            OverlayState::Transcribing { started } => (
-                *started,
-                TRANSCRIBING_HZ,
-                Color::from_rgba8(96, 156, 232, 245), // blue
-            ),
-            _ => return Ok(()),
-        };
-
-        self.pixmap.fill(Color::TRANSPARENT);
-
-        // Subtle dark track so the highlight has visual context on any
-        // desktop colour. No border, no rounded corners — flat line.
-        let mut track = Paint::default();
-        track.set_color(Color::from_rgba8(45, 48, 56, 110));
-        track.anti_alias = false;
-        if let Some(rect) = Rect::from_xywh(0.0, 0.0, WIDTH as f32, HEIGHT as f32) {
-            self.pixmap
-                .fill_rect(rect, &track, Transform::identity(), None);
-        }
-
-        // Single highlight sliding back and forth. Sinusoidal eases at the
-        // edges so the motion doesn't look mechanical.
-        let t = started.elapsed().as_secs_f32();
-        let phase = (t * hz * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-        let max_x = WIDTH as f32 - HIGHLIGHT_W;
-        let x = phase * max_x;
-
-        let mut hl = Paint::default();
-        hl.set_color(highlight_color);
-        hl.anti_alias = false;
-        if let Some(rect) = Rect::from_xywh(x, 0.0, HIGHLIGHT_W, HEIGHT as f32) {
-            self.pixmap
-                .fill_rect(rect, &hl, Transform::identity(), None);
-        }
-
-        self.present()
+    pub fn update(&mut self, status: TrayStatus, text: &str) {
+        self.status = status;
+        self.text = text.encode_utf16().collect();
+        // SAFETY: own window.
+        unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
     }
 
-    fn present(&mut self) -> Result<()> {
-        let mut buf = self
-            .surface
-            .buffer_mut()
-            .map_err(|e| anyhow::anyhow!("buffer_mut: {}", e))?;
-        let pixmap_data = self.pixmap.pixels();
-        for (i, p) in pixmap_data.iter().enumerate() {
-            let demult = demultiply(*p);
-            buf[i] = ((demult[3] as u32) << 24)
-                | ((demult[0] as u32) << 16)
-                | ((demult[1] as u32) << 8)
-                | (demult[2] as u32);
-        }
-        buf.present()
-            .map_err(|e| anyhow::anyhow!("buffer present: {}", e))?;
-        Ok(())
+    pub fn set_status(&mut self, status: TrayStatus) {
+        self.status = status;
+        // SAFETY: own window.
+        unsafe { InvalidateRect(self.hwnd, ptr::null(), 0) };
     }
 
-    pub fn id(&self) -> tao::window::WindowId {
-        self.window.id()
+    pub fn hide(&self) {
+        // SAFETY: own window.
+        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+
+    pub fn paint(&self) {
+        // SAFETY: GDI objects are created, selected, restored and deleted in pairs; the text length is given.
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let screen = BeginPaint(self.hwnd, &mut ps);
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(self.hwnd, &mut r);
+            // off screen first, so that it does not flicker
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, r.right, r.bottom);
+            let old_bmp = SelectObject(dc, bmp);
+            let brush = CreateSolidBrush(BACKGROUND);
+            FillRect(dc, &r, brush);
+            DeleteObject(brush);
+
+            let [red, green, blue, _] = self.status.color();
+            let dot = CreateSolidBrush(u32::from(red) | u32::from(green) << 8 | u32::from(blue) << 16);
+            let (old_brush, old_pen) = (SelectObject(dc, dot), SelectObject(dc, GetStockObject(NULL_PEN)));
+            let (x, y, d) = (self.px(16), r.bottom / 2, self.px(5));
+            Ellipse(dc, x, y - d, x + 2 * d, y + d);
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
+            DeleteObject(dot);
+
+            let old_font = SelectObject(dc, self.font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, TEXT);
+            // the newest words: the text hangs from the bottom, and older lines are clipped off the top
+            let area = RECT { left: self.px(40), top: self.px(10), right: r.right - self.px(16), bottom: r.bottom - self.px(10) };
+            let mut fit = RECT { bottom: area.top, ..area };
+            let flags = DT_WORDBREAK | DT_NOPREFIX;
+            let len = self.text.len() as i32;
+            if len > 0 {
+                let h = DrawTextW(dc, self.text.as_ptr(), len, &mut fit, flags | DT_CALCRECT);
+                let room = area.bottom - area.top;
+                let top = if h > room { area.bottom - h } else { area.top + (room - h) / 2 };
+                IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+                let mut at = RECT { top, bottom: top + h, ..area };
+                DrawTextW(dc, self.text.as_ptr(), len, &mut at, flags);
+            }
+            SelectObject(dc, old_font);
+            SelectClipRgn(dc, ptr::null_mut());
+            BitBlt(screen, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            EndPaint(self.hwnd, &ps);
+        }
     }
 }
 
-fn demultiply(p: PremultipliedColorU8) -> [u8; 4] {
-    let a = p.alpha();
-    if a == 0 {
-        return [0, 0, 0, 0];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::{
+        Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+    };
+
+    unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
     }
-    let r = ((p.red() as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-    let g = ((p.green() as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-    let b = ((p.blue() as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-    [r, g, b, a]
+
+    /// Flashes the caption on screen: `cargo test --bins -- --ignored`. Never focused; its text is drawn. With
+    /// WISP_CAPTION set, saves what was drawn there as raw 32-bit pixels.
+    #[test]
+    #[ignore = "shows a window"]
+    fn caption() {
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let class = windows_sys::w!("WispTest");
+            let instance = GetModuleHandleW(ptr::null());
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class, ..std::mem::zeroed() });
+            let mut o = Overlay::new(class, instance);
+            let long = "These older words have scrolled off the top because the caption only has room for two lines of text. ".repeat(3);
+            o.show(TrayStatus::Recording, &format!("{long}नमस्ते, यह हिंदी है. The newest words."));
+            assert_ne!(GetForegroundWindow(), o.hwnd);
+            o.paint();
+            DwmFlush();
+            DwmFlush();
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(o.hwnd, &mut r);
+            let screen = GetDC(ptr::null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, r.right, r.bottom);
+            SelectObject(dc, bmp);
+            assert_ne!(PrintWindow(o.hwnd, dc, 2 as PRINT_WINDOW_FLAGS), 0);
+            let mut px = vec![0u8; (r.right * r.bottom * 4) as usize];
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: r.right, biHeight: -r.bottom, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            GetDIBits(dc, bmp, 0, r.bottom as u32, px.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
+            o.hide();
+            println!("{}x{}", r.right, r.bottom);
+            if let Ok(p) = std::env::var("WISP_CAPTION") {
+                std::fs::write(p, &px).unwrap();
+            }
+            assert!(px.chunks(4).filter(|p| p[..3].iter().all(|c| *c > 180)).count() > 200, "no text drawn");
+        }
+    }
 }

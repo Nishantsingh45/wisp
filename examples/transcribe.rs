@@ -1,119 +1,47 @@
-//! CLI smoke test: transcribe a single WAV file using the configured model.
+//! Runs WAV files (16 kHz mono 16-bit) through the app's recognizer, and prints timing, memory and text.
 //!
-//! Usage: `cargo run --release --example transcribe -- path\to\audio.wav`
+//!     cargo run --release --example transcribe -- [--live] [--threads N] [--words FILE] <lang> <file.wav>...
 //!
-//! Confirms that the model loads, the (optional) GPU backend initializes, and
-//! end-to-end inference works before wiring the tray app.
+//! --live feeds the audio at the pace of speech, as the app does; without it, as fast as it is recognized.
 
-use std::{env, path::PathBuf, time::Instant};
+use std::{sync::mpsc::sync_channel, thread, time::{Duration, Instant}};
 
-use anyhow::{anyhow, Context, Result};
-use wisp_rs::{
-    config::Config,
-    engine::{Engine, WhisperEngine},
-    pipeline::{resample_to_16k, trim_silence, WHISPER_SAMPLE_RATE},
-};
+use wisp_lib::{config, engine::Engine, mem, wav, words::Words};
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
-    let wav_path = env::args()
-        .nth(1)
-        .ok_or_else(|| anyhow!("usage: transcribe <path-to-wav>"))?;
-    let wav_path = PathBuf::from(wav_path);
-    if !wav_path.exists() {
-        return Err(anyhow!("file not found: {}", wav_path.display()));
-    }
-
-    let config = Config::load_or_default()?;
-    let model_path = config.resolved_model_path();
-    if !model_path.exists() {
-        return Err(anyhow!(
-            "model not found at {}. Run scripts/download-model.ps1 first.",
-            model_path.display()
-        ));
-    }
-
-    println!("Loading model: {}", model_path.display());
-    let language = match config.language.as_str() {
-        "auto" | "" => None,
-        other => Some(other.to_string()),
+fn main() -> Result<(), String> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let live = args.iter().position(|a| a == "--live").map(|i| args.remove(i)).is_some();
+    let threads = match args.iter().position(|a| a == "--threads") {
+        Some(i) if i + 1 < args.len() => args.drain(i..i + 2).nth(1).unwrap().parse().map_err(|_| "bad --threads")?,
+        _ => 4,
     };
-    let mut engine = WhisperEngine::load(&model_path, language)?;
-
-    println!("Reading WAV: {}", wav_path.display());
-    let (samples, sr) = read_wav_mono_f32(&wav_path)?;
-    println!(
-        "  {} samples at {} Hz ({:.2} s)",
-        samples.len(),
-        sr,
-        samples.len() as f32 / sr as f32
-    );
-
-    let resampled = if sr == WHISPER_SAMPLE_RATE {
-        samples
-    } else {
-        println!("Resampling to {} Hz...", WHISPER_SAMPLE_RATE);
-        resample_to_16k(&samples, sr)?
+    let words = match args.iter().position(|a| a == "--words") {
+        Some(i) if i + 1 < args.len() => Words::parse(&std::fs::read_to_string(args.drain(i..i + 2).nth(1).unwrap()).map_err(|e| e.to_string())?),
+        _ => Words::default(),
     };
-    let trimmed = trim_silence(&resampled);
-    println!(
-        "  {} samples after silence trim ({:.2} s)",
-        trimmed.len(),
-        trimmed.len() as f32 / WHISPER_SAMPLE_RATE as f32
-    );
-
-    println!("Transcribing...");
-    let t0 = Instant::now();
-    let text = engine.transcribe(&trimmed)?;
-    let elapsed = t0.elapsed();
-
-    println!("\n--- Transcript ({} ms) ---", elapsed.as_millis());
-    println!("{text}");
-    println!("--- end ---");
-
+    let (lang, files) = args.split_first().ok_or("usage: transcribe [--live] [--threads N] [--words FILE] <lang> <file.wav>...")?;
+    let dir = config::models_dir();
+    let pack = config::languages(&dir).into_iter().find(|(l, _)| l == lang).ok_or(format!("no pack for {lang} in {}", dir.display()))?.1;
+    let mut engine = Engine::new(dir, threads);
+    for f in files {
+        let audio = wav::read(f)?;
+        let (tx, rx) = sync_channel(if live { 10_000 } else { 0 });
+        thread::spawn(move || {
+            let start = Instant::now();
+            for (i, c) in audio.chunks(640).enumerate() {
+                if live {
+                    thread::sleep(Duration::from_millis(40 * (i as u64 + 1)).saturating_sub(start.elapsed()));
+                }
+                if tx.send(Ok((Instant::now(), c.to_vec()))).is_err() {
+                    return;
+                }
+            }
+        });
+        let d = engine.dictate(&pack, lang, &words, &rx, |_| {})?;
+        println!("{f}\t{}\t{}\t{}", d.audio.as_millis(), d.wait.as_millis(), d.text);
+    }
+    eprintln!("loaded: {}", mem::text());
+    engine.unload();
+    eprintln!("unloaded: {}", mem::text());
     Ok(())
-}
-
-fn read_wav_mono_f32(path: &std::path::Path) -> Result<(Vec<f32>, u32)> {
-    let mut reader = hound::WavReader::open(path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
-    let spec = reader.spec();
-    let sr = spec.sample_rate;
-    let channels = spec.channels as usize;
-
-    let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .collect::<Result<Vec<f32>, _>>()
-            .context("failed to read float samples")?,
-        hound::SampleFormat::Int => match spec.bits_per_sample {
-            16 => reader
-                .samples::<i16>()
-                .map(|s| s.map(|v| v as f32 / i16::MAX as f32))
-                .collect::<Result<Vec<f32>, _>>()
-                .context("failed to read i16 samples")?,
-            32 => reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| v as f32 / i32::MAX as f32))
-                .collect::<Result<Vec<f32>, _>>()
-                .context("failed to read i32 samples")?,
-            other => return Err(anyhow!("unsupported bit depth: {}", other)),
-        },
-    };
-
-    let mono = if channels == 1 {
-        raw
-    } else {
-        raw.chunks_exact(channels)
-            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-            .collect()
-    };
-
-    Ok((mono, sr))
 }

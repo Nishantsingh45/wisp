@@ -1,459 +1,424 @@
-// Hide the console window on Windows release builds (we have a tray icon for UX).
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! The tray app. The main thread has the windows, hotkey and paste; a worker thread recognizes; each recording has a
+//! short-lived capture thread.
+#![windows_subsystem = "windows"]
+
+mod overlay;
 
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::PathBuf,
+    ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc,
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+        Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use anyhow::{anyhow, Context, Result};
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
-use global_hotkey::{
-    hotkey::HotKey,
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+use overlay::Overlay;
+use windows_sys::{
+    w,
+    Win32::{
+        Foundation::*,
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
 };
-use tao::{
-    event::Event,
-    event_loop::{ControlFlow, EventLoopBuilder},
-};
-use tracing::{error, info, warn};
-use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem},
-    TrayIconBuilder,
-};
-
-use wisp_rs::{
-    config::Config,
+use wisp_lib::{
+    audio::Recording,
+    autostart,
+    config::{self, Config},
+    engine::{Audio, Dictation, Engine},
+    hotkey,
     icons::{self, TrayStatus},
-    inject,
-    metrics,
-    overlay::{Overlay, OverlayState},
-    pipeline::{resample_to_16k, trim_silence, WHISPER_SAMPLE_RATE},
-    recorder::Recorder,
-    state::AppState,
+    inject, log, mem,
+    words::{self, Words},
 };
 
-#[derive(Debug)]
-enum WorkerCmd {
-    StartRecording,
-    StopAndTranscribe,
-    Quit,
+const CLASS: *const u16 = w!("Wisp");
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_WORKER: u32 = WM_APP + 2;
+const TIMER_KEY: usize = 1;
+const TIMER_HIDE: usize = 2;
+const MENU_QUIT: usize = 1;
+const MENU_WORDS: usize = 2;
+const MENU_STARTUP: usize = 3;
+const MENU_LANG: usize = 100;
+
+struct Job {
+    id: u64,
+    pack: PathBuf,
+    lang: String,
+    audio: Receiver<Audio>,
 }
 
-fn main() -> Result<()> {
-    init_logging()?;
-
-    let config = Config::load_or_default()?;
-    info!(?config, "loaded config");
-
-    // Dev-only metrics. No-op unless OPENWHISPR_METRICS=1 is set in the env.
-    metrics::log_disk(&config.resolved_model_path());
-    metrics::log_ram("startup");
-
-    // --- Worker thread owns the recorder + engine. -----------------------------
-    let (cmd_tx, cmd_rx) = bounded::<WorkerCmd>(8);
-    let (status_tx, status_rx) = bounded::<TrayStatus>(16);
-    let (overlay_tx, overlay_rx) = bounded::<OverlayState>(16);
-    let recording_flag = Arc::new(AtomicBool::new(false));
-    // Shared atomic for the live audio meter: written by the cpal callback in
-    // the worker, read by the overlay on the main thread.
-    let audio_level = Arc::new(AtomicU32::new(0));
-    let worker_recording = Arc::clone(&recording_flag);
-    let worker_cmd_tx = cmd_tx.clone();
-    let worker_status_tx = status_tx.clone();
-    let worker_overlay_tx = overlay_tx.clone();
-    let worker_audio_level = Arc::clone(&audio_level);
-    let worker_config = config.clone();
-
-    let _worker_handle = thread::Builder::new()
-        .name("worker".into())
-        .spawn(move || {
-            if let Err(e) = run_worker(
-                worker_config,
-                cmd_rx,
-                worker_cmd_tx,
-                worker_recording,
-                worker_status_tx,
-                worker_overlay_tx,
-                worker_audio_level,
-            ) {
-                error!(error = ?e, "worker thread crashed");
-            }
-        })
-        .context("failed to spawn worker thread")?;
-
-    // --- Hotkey + tray run on the main thread. ---------------------------------
-    let hotkey_manager = GlobalHotKeyManager::new().context("failed to init hotkey manager")?;
-    let parsed_hotkey: HotKey = config
-        .hotkey
-        .parse()
-        .with_context(|| format!("invalid hotkey string: {}", config.hotkey))?;
-    hotkey_manager
-        .register(parsed_hotkey)
-        .context("failed to register global hotkey")?;
-    let hotkey_id = parsed_hotkey.id();
-    info!(hotkey = %config.hotkey, id = hotkey_id, "global hotkey registered");
-
-    let event_loop = EventLoopBuilder::new().build();
-
-    // Pre-render the four tray-icon states so we can flip between them cheaply.
-    let icon_idle = make_icon(TrayStatus::Idle)?;
-    let icon_recording = make_icon(TrayStatus::Recording)?;
-    let icon_transcribing = make_icon(TrayStatus::Transcribing)?;
-    let icon_error = make_icon(TrayStatus::Error)?;
-
-    let tray_menu = Menu::new();
-    let item_status = MenuItem::new("Wisp (idle)", false, None);
-    let item_quit = MenuItem::new("Quit", true, None);
-    tray_menu
-        .append_items(&[&item_status, &item_quit])
-        .context("failed to build tray menu")?;
-    let status_id = item_status.id().clone();
-    let quit_id = item_quit.id().clone();
-
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(tray_menu))
-        .with_tooltip("Wisp — local dictation")
-        .with_icon(icon_idle.clone())
-        .build()
-        .context("failed to create tray icon")?;
-
-    // Floating overlay pill (hidden until the user starts dictating).
-    let mut overlay = Overlay::new(&event_loop)?;
-    overlay.set_audio_level(Arc::clone(&audio_level));
-    let overlay_window_id = overlay.id();
-
-    let hotkey_events = GlobalHotKeyEvent::receiver();
-    let menu_events = MenuEvent::receiver();
-
-    event_loop.run(move |event, _, control_flow| {
-        // Strip animates during both Listening (red) and Transcribing (blue);
-        // everything else is hidden, so a slow tick is fine.
-        let next_tick = {
-            let s = overlay.state.lock();
-            if matches!(
-                &*s,
-                OverlayState::Listening { .. } | OverlayState::Transcribing { .. }
-            ) {
-                Duration::from_millis(33) // ~30 fps for the sliding highlight
-            } else {
-                Duration::from_millis(200)
-            }
-        };
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + next_tick);
-
-        // Repaint overlay on RedrawRequested events.
-        if let Event::RedrawRequested(window_id) = &event {
-            if *window_id == overlay_window_id {
-                if let Err(e) = overlay.paint() {
-                    warn!(error = ?e, "overlay paint failed");
-                }
-            }
-        }
-
-        // Drain pending hotkey events.
-        // Push-to-talk: hold the hotkey to record, release to transcribe.
-        while let Ok(ev) = hotkey_events.try_recv() {
-            if ev.id != hotkey_id {
-                continue;
-            }
-            let cmd = match ev.state {
-                HotKeyState::Pressed => WorkerCmd::StartRecording,
-                HotKeyState::Released => WorkerCmd::StopAndTranscribe,
-            };
-            if let Err(e) = cmd_tx.send(cmd) {
-                error!(error = %e, "failed to send hotkey command");
-            }
-        }
-
-        // Drain pending menu events.
-        while let Ok(ev) = menu_events.try_recv() {
-            if ev.id == quit_id {
-                let _ = cmd_tx.send(WorkerCmd::Quit);
-                *control_flow = ControlFlow::Exit;
-            } else if ev.id == status_id {
-                // Disabled label, but consume the event anyway.
-            }
-        }
-
-        // Drain tray status updates from worker and switch the icon.
-        while let Ok(status) = status_rx.try_recv() {
-            let icon = match status {
-                TrayStatus::Idle => icon_idle.clone(),
-                TrayStatus::Recording => icon_recording.clone(),
-                TrayStatus::Transcribing => icon_transcribing.clone(),
-                TrayStatus::Error => icon_error.clone(),
-            };
-            let _ = tray.set_icon(Some(icon));
-        }
-
-        // Drain overlay state updates from worker.
-        while let Ok(s) = overlay_rx.try_recv() {
-            overlay.set_state(s);
-        }
-
-        // Drive overlay animations + auto-hide.
-        let needs_redraw = overlay.tick();
-        if needs_redraw {
-            if let Err(e) = overlay.paint() {
-                warn!(error = ?e, "overlay paint failed");
-            }
-        }
-
-        if matches!(event, Event::LoopDestroyed) {
-            let _ = cmd_tx.send(WorkerCmd::Quit);
-        }
-    });
-
-    // Unreachable: `event_loop.run` never returns on supported platforms.
-    #[allow(unreachable_code)]
-    Ok(())
+/// What the worker has for the main thread.
+#[derive(Default)]
+struct News {
+    /// The newest text of the job being recognized.
+    live: Option<(u64, String)>,
+    done: VecDeque<(u64, Result<Dictation, String>)>,
 }
 
-fn make_icon(status: TrayStatus) -> Result<tray_icon::Icon> {
-    let rgba = icons::render(status);
-    tray_icon::Icon::from_rgba(rgba, icons::ICON_SIZE, icons::ICON_SIZE)
-        .map_err(|e| anyhow!("failed to build tray icon: {}", e))
-}
-
-fn run_worker(
+struct App {
+    hwnd: HWND,
+    overlay: Overlay,
+    icons: [(TrayStatus, HICON); 4],
     config: Config,
-    cmd_rx: Receiver<WorkerCmd>,
-    _cmd_tx: Sender<WorkerCmd>,
-    recording_flag: Arc<AtomicBool>,
-    status_tx: Sender<TrayStatus>,
-    overlay_tx: Sender<OverlayState>,
-    audio_level: Arc<AtomicU32>,
-) -> Result<()> {
-    // Engine + recorder are owned by THIS thread and only used from THIS thread.
-    // This matters: Vulkan device contexts have thread affinity on Windows, and
-    // touching them from a different thread serializes through kernel mode and
-    // tanks performance (we observed ~5x slowdown when transcription ran on a
-    // spawned thread vs. the thread that created the engine).
-    let mut recorder = Recorder::new(audio_level).context("failed to init audio recorder")?;
-    let mut state = AppState::new(config.clone());
+    langs: Vec<(String, PathBuf)>,
+    key: u32,
+    jobs: Sender<Job>,
+    news: Arc<Mutex<News>>,
+    recording: Option<Recording>,
+    /// Id of the newest recording, and how many are not finished.
+    last_id: u64,
+    pending: usize,
+    taskbar_created: u32,
+}
 
-    // Preload the model + run a warmup inference synchronously, on this thread.
-    // Blocks the command queue until ready; that's fine because the user can't
-    // dictate before this completes anyway.
-    let t0 = Instant::now();
-    if let Err(e) = state.ensure_engine() {
-        error!(error = ?e, "model load failed");
-        return Err(e);
-    }
-    let load_ms = t0.elapsed().as_millis() as u64;
-    let t1 = Instant::now();
-    if let Err(e) = state.warmup() {
-        warn!(error = ?e, "warmup inference failed (non-fatal)");
-    }
-    info!(
-        load_ms,
-        warmup_ms = t1.elapsed().as_millis() as u64,
-        "engine ready"
-    );
-    metrics::log_ram("engine_warm");
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
 
-    // Poll every 30 s so the worker can periodically check whether the model
-    // has been idle long enough to evict (see config.idle_evict_secs, default
-    // 600 s = 10 min). The 30 s tick adds at most 30 s of staleness to the
-    // eviction timing, which is fine for a 10-minute timeout. When the model
-    // is dropped, the next hotkey press will lazy-load it again (~1 s) and
-    // the first inference will be slower than steady-state because the
-    // Vulkan shaders haven't been re-warmed.
-    const IDLE_TICK: Duration = Duration::from_secs(30);
-    loop {
-        let cmd = match cmd_rx.recv_timeout(IDLE_TICK) {
-            Ok(cmd) => cmd,
-            Err(RecvTimeoutError::Timeout) => {
-                if state.evict_if_idle() {
-                    metrics::log_ram("after_idle_evict");
-                }
-                continue;
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
+fn main() {
+    log::init();
+    if let Err(e) = run() {
+        log::write(&format!("cannot start: {e}"));
+        let text: Vec<u16> = e.encode_utf16().chain([0]).collect();
+        // SAFETY: null-terminated strings.
+        unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), w!("Wisp"), MB_ICONERROR | MB_SETFOREGROUND) };
+    }
+}
+
+fn run() -> Result<(), String> {
+    // SAFETY: plain Win32 calls with valid, null-terminated names and structs that outlive them.
+    unsafe {
+        CreateMutexW(ptr::null(), 0, w!("Local\\wisp"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Err("Wisp is already running. Look for its icon near the clock.".into());
+        }
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let mut config = Config::load();
+        let models = config::models_dir();
+        let langs = config::languages(&models);
+        if langs.is_empty() || !models.join("silero_vad.onnx").is_file() {
+            return Err(format!("No speech model found in {}.\n\nRun scripts\\download-models.ps1.", models.display()));
+        }
+        if !langs.iter().any(|(l, _)| *l == config.language) {
+            log::write(&format!("no pack for language {:?}, using {:?}", config.language, langs[0].0));
+            config.language = langs[0].0.clone();
+        }
+        let (mods, key) = hotkey::parse(&config.hotkey).ok_or(format!("Bad hotkey in the settings: {}", config.hotkey))?;
+
+        let instance = GetModuleHandleW(ptr::null());
+        let class = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: instance, lpszClassName: CLASS, ..std::mem::zeroed() };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, CLASS, WS_POPUP, 0, 0, 0, 0, ptr::null_mut(), ptr::null_mut(), instance, ptr::null());
+        if hwnd.is_null() {
+            return Err("Cannot create a window.".into());
+        }
+        if RegisterHotKey(hwnd, 1, mods, key) == 0 {
+            return Err(format!("The hotkey {} is used by another program (is an older Wisp running?).\n\nQuit that program, or change the hotkey in {}.", config.hotkey, Config::path().unwrap_or_default().display()));
+        }
+
+        let news = Arc::new(Mutex::new(News::default()));
+        let (jobs, job_rx) = channel();
+        let engine = Engine::new(models, config.threads);
+        let (to, idle, window) = (news.clone(), config.unload_after_secs, hwnd as usize);
+        thread::Builder::new().name("worker".into()).spawn(move || worker(engine, &job_rx, &to, idle, window)).map_err(|e| e.to_string())?;
+
+        let all = [TrayStatus::Idle, TrayStatus::Recording, TrayStatus::Transcribing, TrayStatus::Error];
+        log::write(&format!("started: hotkey={} language={} threads={} {}", config.hotkey, config.language, config.threads, mem::text()));
+        let app = App {
+            hwnd,
+            overlay: Overlay::new(CLASS, instance),
+            icons: all.map(|s| (s, make_icon(s, instance))),
+            config,
+            langs,
+            key,
+            jobs,
+            news,
+            recording: None,
+            last_id: 0,
+            pending: 0,
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
-        match cmd {
-            WorkerCmd::StartRecording => {
-                if recording_flag.load(Ordering::SeqCst) {
-                    continue;
-                }
-                if let Err(e) = recorder.start() {
-                    error!(error = ?e, "failed to start recording");
-                    notify_error("Failed to start recording", &format!("{e}"));
-                    let _ = status_tx.send(TrayStatus::Error);
-                    let _ = overlay_tx.send(OverlayState::Error {
-                        message: format!("{e}"),
-                        shown_at: Instant::now(),
-                    });
-                    continue;
-                }
-                recording_flag.store(true, Ordering::SeqCst);
-                let _ = status_tx.send(TrayStatus::Recording);
-                let _ = overlay_tx.send(OverlayState::Listening {
-                    started: Instant::now(),
-                });
-                info!("recording started");
-                metrics::log_ram("recording_start");
-            }
-            WorkerCmd::StopAndTranscribe => {
-                if !recording_flag.load(Ordering::SeqCst) {
-                    continue;
-                }
-                let samples = recorder.stop();
-                let sr = recorder.sample_rate;
-                recording_flag.store(false, Ordering::SeqCst);
-                let _ = status_tx.send(TrayStatus::Transcribing);
-                let _ = overlay_tx.send(OverlayState::Transcribing {
-                    started: Instant::now(),
-                });
-                info!(
-                    n_samples = samples.len(),
-                    sr,
-                    duration_ms = samples.len() as u64 * 1000 / sr.max(1) as u64,
-                    "recording stopped, transcribing"
-                );
-                metrics::log_ram("transcribe_start");
+        app.tray(NIM_ADD, TrayStatus::Idle);
+        APP.set(Some(app));
 
-                // Run transcription INLINE on this thread so the engine never
-                // crosses thread boundaries. Worst case the next hotkey press
-                // queues behind this — acceptable, since you can't usefully
-                // overlap dictations anyway.
-                let t0 = Instant::now();
-                match transcribe_and_paste(&mut state, samples, sr) {
-                    Ok(text) => {
-                        let _ = status_tx.send(TrayStatus::Idle);
-                        let _ = overlay_tx.send(OverlayState::Done {
-                            text: text.clone(),
-                            shown_at: Instant::now(),
-                        });
-                        metrics::log_ram("transcribe_done");
-                        if !text.is_empty() && config.show_success_notification {
-                            notify_success(&text, t0.elapsed());
-                        }
-                    }
-                    Err(e) => {
-                        error!(error = ?e, "transcription failed");
-                        notify_error("Transcription failed", &format!("{e}"));
-                        let _ = status_tx.send(TrayStatus::Error);
-                        let _ = overlay_tx.send(OverlayState::Error {
-                            message: format!("{e}"),
-                            shown_at: Instant::now(),
-                        });
-                    }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+        if let Some(app) = APP.take() {
+            app.tray(NIM_DELETE, TrayStatus::Idle);
+        }
+        log::write("quit");
+    }
+    Ok(())
+}
+
+fn worker(mut engine: Engine, jobs: &Receiver<Job>, news: &Mutex<News>, idle_secs: u64, window: usize) {
+    // SAFETY: posting to a window that may be gone only fails.
+    let wake = || unsafe { PostMessageW(window as HWND, WM_WORKER, 0, 0) };
+    loop {
+        let job = if engine.is_loaded() && idle_secs > 0 {
+            match jobs.recv_timeout(Duration::from_secs(idle_secs)) {
+                Ok(j) => j,
+                Err(RecvTimeoutError::Timeout) => {
+                    engine.unload();
+                    log::write(&format!("model unloaded: {}", mem::text()));
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match jobs.recv() {
+                Ok(j) => j,
+                Err(_) => return,
+            }
+        };
+        let words = Words::load(); // every time: edits need no restart
+        if words.phrases.len() > words::MAX {
+            log::write(&format!("words.txt has {} words, only the first {} are favored", words.phrases.len(), words::MAX));
+        }
+        let show = |text: &str| {
+            news.lock().unwrap().live = Some((job.id, text.to_string()));
+            wake();
+        };
+        // a bug in the recognizer costs one dictation, not the app
+        let r = catch_unwind(AssertUnwindSafe(|| engine.dictate(&job.pack, &job.lang, &words, &job.audio, show))).unwrap_or_else(|_| {
+            engine.unload();
+            Err("Speech recognition failed. Please try again.".into())
+        });
+        match &r {
+            Ok(d) => log::write(&format!("dictated: language={} audio_ms={} wait_ms={} chars={} {}", job.lang, d.audio.as_millis(), d.wait.as_millis(), d.text.chars().count(), mem::text())),
+            Err(e) => log::write(&format!("failed: {e}")),
+        }
+        news.lock().unwrap().done.push_back((job.id, r));
+        wake();
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // try_borrow: a call below can bring a message for this window back in before it returns (the menu's own message
+    // loop does); such a message gets the default handling
+    let handled = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(|app| app.message(hwnd, msg, wp, lp))));
+    match handled {
+        Some(After::Done) => 0,
+        Some(After::Menu) => {
+            menu(hwnd);
+            0
+        }
+        // SAFETY: the arguments Windows gave.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+enum After {
+    Done,
+    /// Open the tray menu once the app is no longer borrowed.
+    Menu,
+    Default,
+}
+
+impl App {
+    fn message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> After {
+        match msg {
+            WM_PAINT if hwnd == self.overlay.hwnd => self.overlay.paint(),
+            WM_HOTKEY => self.start(),
+            // SAFETY: no memory involved.
+            WM_TIMER if wp == TIMER_KEY => unsafe {
+                if GetAsyncKeyState(self.key as i32) >= 0 {
+                    self.stop();
+                }
+            },
+            WM_TIMER if wp == TIMER_HIDE => {
+                // SAFETY: own window.
+                unsafe { KillTimer(self.hwnd, TIMER_HIDE) };
+                if self.pending == 0 {
+                    self.overlay.hide();
+                    self.tray(NIM_MODIFY, TrayStatus::Idle);
                 }
             }
-            WorkerCmd::Quit => {
-                info!("worker received quit");
-                break;
+            WM_WORKER => self.news(),
+            WM_TRAY if matches!(lp as u32, WM_RBUTTONUP | WM_LBUTTONUP) => return After::Menu,
+            // Explorer restarted: the icon is gone
+            m if m == self.taskbar_created => self.tray(NIM_ADD, self.status()),
+            _ => return After::Default,
+        }
+        After::Done
+    }
+
+    fn status(&self) -> TrayStatus {
+        match (&self.recording, self.pending) {
+            (Some(_), _) => TrayStatus::Recording,
+            (None, 0) => TrayStatus::Idle,
+            _ => TrayStatus::Transcribing,
+        }
+    }
+
+    fn start(&mut self) {
+        if self.recording.is_some() {
+            return;
+        }
+        let Some((lang, pack)) = self.langs.iter().find(|(l, _)| *l == self.config.language).cloned() else { return };
+        match Recording::start() {
+            Ok((rec, audio)) => {
+                self.recording = Some(rec);
+                self.last_id += 1;
+                self.pending += 1;
+                let _ = self.jobs.send(Job { id: self.last_id, pack, lang, audio });
+                // SAFETY: own window.
+                unsafe {
+                    KillTimer(self.hwnd, TIMER_HIDE);
+                    SetTimer(self.hwnd, TIMER_KEY, 15, None);
+                }
+                self.overlay.show(TrayStatus::Idle, ""); // "Listening" once audio arrives: opening a microphone takes a moment
+                self.tray(NIM_MODIFY, TrayStatus::Recording);
+            }
+            Err(e) => self.error(&format!("Cannot start recording: {e}")),
+        }
+    }
+
+    fn stop(&mut self) {
+        // SAFETY: own window.
+        unsafe { KillTimer(self.hwnd, TIMER_KEY) };
+        if let Some(r) = self.recording.take() {
+            r.stop();
+            if self.pending > 0 {
+                self.tray(NIM_MODIFY, TrayStatus::Transcribing);
+                self.overlay.set_status(TrayStatus::Transcribing);
             }
         }
     }
 
-    Ok(())
-}
-
-fn transcribe_and_paste(
-    state: &mut AppState,
-    samples: Vec<f32>,
-    input_sr: u32,
-) -> Result<String> {
-    if samples.is_empty() {
-        warn!("empty sample buffer, skipping transcription");
-        return Ok(String::new());
+    fn news(&mut self) {
+        let News { live, done } = std::mem::take(&mut *self.news.lock().unwrap());
+        if let Some((id, text)) = live {
+            if id == self.last_id && self.pending > 0 {
+                let text = if text.is_empty() || !self.config.show_live_text { "Listening\u{2026}" } else { &text };
+                self.overlay.update(self.status(), text);
+            }
+        }
+        for (id, result) in done {
+            self.pending -= 1;
+            if id == self.last_id {
+                self.stop(); // still recording only if the microphone or the recognizer failed
+            }
+            let result = result.and_then(|d| if d.text.is_empty() { Ok(()) } else { inject::paste(self.hwnd, &d.text) });
+            match result {
+                Err(e) => self.error(&e),
+                Ok(()) if self.pending == 0 => {
+                    self.overlay.hide();
+                    self.tray(NIM_MODIFY, TrayStatus::Idle);
+                }
+                Ok(()) => {}
+            }
+        }
     }
 
-    let t_total_start = Instant::now();
-    let resampled = resample_to_16k(&samples, input_sr).context("resample failed")?;
-    let trimmed = trim_silence(&resampled);
-    let t_resample = t_total_start.elapsed();
-
-    if trimmed.len() < (WHISPER_SAMPLE_RATE / 4) as usize {
-        // Less than 250 ms of audio after trimming — likely a misfire.
-        warn!(
-            samples = trimmed.len(),
-            "audio too short after silence trim, skipping"
-        );
-        return Ok(String::new());
+    /// Shown for a few seconds.
+    fn error(&mut self, e: &str) {
+        log::write(e);
+        if self.recording.is_none() {
+            self.overlay.show(TrayStatus::Error, e);
+            self.tray(NIM_MODIFY, TrayStatus::Error);
+            // SAFETY: own window.
+            unsafe { SetTimer(self.hwnd, TIMER_HIDE, 5000, None) };
+        }
     }
 
-    let t1 = Instant::now();
-    let engine = state.ensure_engine().context("engine load failed")?;
-    let text = engine.transcribe(&trimmed)?;
-    let t_infer = t1.elapsed();
-
-    if text.is_empty() {
-        info!(
-            resample_ms = t_resample.as_millis() as u64,
-            infer_ms = t_infer.as_millis() as u64,
-            total_ms = t_total_start.elapsed().as_millis() as u64,
-            chars = 0,
-            "transcribed (empty)"
-        );
-        return Ok(String::new());
+    fn tray(&self, action: NOTIFY_ICON_MESSAGE, status: TrayStatus) {
+        // SAFETY: a zeroed NOTIFYICONDATAW is valid; the tip is shorter than its buffer.
+        unsafe {
+            let mut d: NOTIFYICONDATAW = std::mem::zeroed();
+            d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            d.hWnd = self.hwnd;
+            d.uID = 1;
+            d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+            d.uCallbackMessage = WM_TRAY;
+            d.hIcon = self.icons.iter().find(|(s, _)| *s == status).map_or(ptr::null_mut(), |(_, i)| *i);
+            let tip = format!("Wisp: hold {} and speak ({})", self.config.hotkey, config::language_name(&self.config.language));
+            let n = d.szTip.len() - 1;
+            for (to, c) in d.szTip[..n].iter_mut().zip(tip.encode_utf16()) {
+                *to = c;
+            }
+            Shell_NotifyIconW(action, &d);
+        }
     }
 
-    let t_paste_start = Instant::now();
-    inject::paste(&text)?;
-    let t_paste = t_paste_start.elapsed();
-
-    info!(
-        resample_ms = t_resample.as_millis() as u64,
-        infer_ms = t_infer.as_millis() as u64,
-        paste_ms = t_paste.as_millis() as u64,
-        total_ms = t_total_start.elapsed().as_millis() as u64,
-        chars = text.len(),
-        "transcribed"
-    );
-
-    Ok(text)
+    fn set_language(&mut self, i: usize) {
+        if let Some((l, _)) = self.langs.get(i) {
+            self.config.language = l.clone();
+            self.config.save();
+            self.tray(NIM_MODIFY, self.status());
+        }
+    }
 }
 
-fn init_logging() -> Result<()> {
-    use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-
-    let dirs = directories::ProjectDirs::from("", "", "wisp")
-        .ok_or_else(|| anyhow!("could not resolve log directory"))?;
-    let log_dir = dirs.data_local_dir();
-    std::fs::create_dir_all(log_dir).ok();
-
-    let file_appender = tracing_appender::rolling::never(log_dir, "wisp.log");
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
-    let registry = tracing_subscriber::registry()
-        .with(env_filter)
-        .with(fmt::layer().with_writer(file_appender).with_ansi(false));
-
-    // Also log to stderr in debug builds.
-    #[cfg(debug_assertions)]
-    let registry = registry.with(fmt::layer().with_writer(std::io::stderr));
-
-    registry.try_init().ok();
-    Ok(())
+/// The word list, in the user's text editor.
+fn open_words() -> Result<(), String> {
+    let path: Vec<u16> = words::create()?.display().to_string().encode_utf16().chain([0]).collect();
+    // SAFETY: null-terminated strings.
+    let r = unsafe { ShellExecuteW(ptr::null_mut(), w!("open"), path.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
+    if r as usize > 32 { Ok(()) } else { Err("Cannot open words.txt.".into()) }
 }
 
-fn notify_error(title: &str, body: &str) {
-    let _ = notify_rust::Notification::new()
-        .summary(title)
-        .body(body)
-        .show();
-}
-
-fn notify_success(text: &str, elapsed: Duration) {
-    // Truncate long transcripts so the toast doesn't dominate the screen.
-    let preview = if text.chars().count() > 80 {
-        let head: String = text.chars().take(77).collect();
-        format!("{head}...")
-    } else {
-        text.to_string()
+/// The tray menu: the installed languages, the settings and Quit. Runs its own message loop, so the app must not be borrowed.
+fn menu(hwnd: HWND) {
+    let items: Vec<(String, bool)> = APP.with_borrow(|a| a.as_ref().map_or(Vec::new(), |a| a.langs.iter().map(|(l, _)| (config::language_name(l).to_string(), *l == a.config.language)).collect()));
+    let startup = autostart::is_on();
+    // SAFETY: null-terminated labels that outlive the calls that copy them; the menu is destroyed after use.
+    let chosen = unsafe {
+        let m = CreatePopupMenu();
+        for (i, (name, on)) in items.iter().enumerate() {
+            let label: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            AppendMenuW(m, if *on { MF_CHECKED } else { 0 }, MENU_LANG + i, label.as_ptr());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(m, 0, MENU_WORDS, w!("Custom words\u{2026}"));
+        AppendMenuW(m, if startup { MF_CHECKED } else { 0 }, MENU_STARTUP, w!("Start with Windows"));
+        AppendMenuW(m, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(m, 0, MENU_QUIT, w!("Quit"));
+        let mut p = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut p);
+        SetForegroundWindow(hwnd); // else the menu stays open when clicking elsewhere
+        let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, ptr::null());
+        DestroyMenu(m);
+        c as usize
     };
-    let _ = notify_rust::Notification::new()
-        .summary(&format!("Wisp ({} ms)", elapsed.as_millis()))
-        .body(&preview)
-        .timeout(notify_rust::Timeout::Milliseconds(2500))
-        .show();
+    let result = match chosen {
+        MENU_WORDS => open_words(),
+        MENU_STARTUP => autostart::set(!startup),
+        _ => Ok(()),
+    };
+    if let Err(e) = result {
+        APP.with_borrow_mut(|a| a.iter_mut().for_each(|a| a.error(&e)));
+    }
+    match chosen {
+        // SAFETY: ends the message loop of this thread.
+        MENU_QUIT => unsafe { PostQuitMessage(0) },
+        c if c >= MENU_LANG => APP.with_borrow_mut(|a| {
+            if let Some(a) = a {
+                a.set_language(c - MENU_LANG);
+            }
+        }),
+        _ => {}
+    }
+}
+
+fn make_icon(s: TrayStatus, instance: HINSTANCE) -> HICON {
+    let mut px = icons::render(s);
+    for p in px.chunks_exact_mut(4) {
+        p.swap(0, 2); // RGBA to BGRA
+    }
+    let n = icons::ICON_SIZE as i32;
+    let mask = vec![0u8; (n * n / 8) as usize];
+    // SAFETY: both bitmaps have the size given: 1 and 32 bits per pixel.
+    unsafe { CreateIcon(instance, n, n, 1, 32, mask.as_ptr(), px.as_ptr()) }
 }

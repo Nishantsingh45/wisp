@@ -1,89 +1,58 @@
 [package]
-name = "wisp-rs"
-version = "0.1.0"
+name = "wisp"
+version = "0.2.0"
 edition = "2021"
-description = "Wisp — lightweight local dictation tool for Windows (CPU/iGPU/GPU)"
+description = "Free, offline voice typing for Windows: hold a key, speak, and the text is pasted"
 license = "MIT"
-readme = "README.md"
 repository = "https://github.com/Nishantsingh45/wisp"
-homepage = "https://github.com/Nishantsingh45/wisp"
-keywords = ["whisper", "dictation", "speech-to-text", "windows", "local"]
-categories = ["multimedia::audio", "command-line-utilities"]
-rust-version = "1.74"
+publish = false
+
+[lib]
+name = "wisp_lib"
 
 [[bin]]
 name = "wisp"
 path = "src/main.rs"
 
-[[example]]
-name = "transcribe"
-path = "examples/transcribe.rs"
-
 [features]
-default = []
-# Enable Vulkan GPU acceleration. Requires Vulkan SDK installed at build time.
-# Works on Intel/AMD/NVIDIA. Generic compute path — not tuned per-vendor.
-vulkan = ["whisper-rs/vulkan"]
-# Enable CUDA acceleration (NVIDIA only). Requires CUDA toolkit at build time.
-cuda = ["whisper-rs/cuda"]
-# Enable Intel SYCL acceleration (Intel iGPU + CPU via oneAPI). Requires the
-# Intel oneAPI Base Toolkit installed at build time. Targets Xe-LPG / Arc /
-# Iris Xe iGPUs and modern Intel CPUs. Mutually exclusive with `vulkan` and
-# `cuda` at runtime — pick the one that matches the target hardware. To remove:
-# build without --features intel-sycl; no source changes required.
-intel-sycl = ["whisper-rs/intel-sycl"]
+# Development only: feed the WAV named by WISP_TEST_WAV instead of the microphone.
+test-audio = []
 
 [dependencies]
-# Inference
-whisper-rs = { version = "0.16", default-features = false }
+# Vendored: the upstream git repository carries hundreds of MB of models.
+tinyasr = { path = "vendor/tinyasr" }
 
-# Audio
-cpal = "0.15"
-ringbuf = "0.4"
-rubato = "0.15"
-hound = "3.5"
-
-# Voice activity detection
-webrtc-vad = "0.4"
-
-# UI / OS integration
-tray-icon = "0.14"
-tao = "0.30"
-global-hotkey = "0.5"
-arboard = "3.4"
-enigo = "0.2"
-notify-rust = "4"
-
-# Config / state
-serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-directories = "5"
-
-# Error handling + logging
-anyhow = "1"
-thiserror = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
-
-# Utilities
-parking_lot = "0.12"
-crossbeam-channel = "0.5"
-
-# Floating overlay window (softbuffer pixel access + drawing).
-# `ab_glyph` was removed when the overlay dropped text labels in favour of the
-# minimal indicator design — re-add it here if you reintroduce text rendering.
-softbuffer = "0.4"
-tiny-skia = "0.11"
-
-# Windows resource metrics: GetProcessMemoryInfo + GetCurrentProcess for the
-# RAM-usage logging in src/metrics.rs. Tiny on its own, and 0.61 dedupes with
-# the transitive copy already pulled in by tao/cpal/etc.
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
+
+# Only the recognizer needs speed; the app shell is optimized for size.
+[profile.release.package.wisp]
+opt-level = "s"
+
+[workspace]

@@ -3,7 +3,7 @@
 
 const SIZE: u32 = 32;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrayStatus {
     Idle,
     Recording,
@@ -12,7 +12,7 @@ pub enum TrayStatus {
 }
 
 impl TrayStatus {
-    fn color(self) -> [u8; 4] {
+    pub fn color(self) -> [u8; 4] {
         match self {
             TrayStatus::Idle => [160, 160, 160, 255],         // gray
             TrayStatus::Recording => [220, 40, 40, 255],      // red
