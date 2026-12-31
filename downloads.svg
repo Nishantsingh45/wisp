@@ -3,7 +3,11 @@
 <text x="60" y="32" font-size="15" font-weight="600" fill="#0b0b0b">Total downloads</text>
 <line x1="60" x2="690" y1="200" y2="200" stroke="#e1e0d9"/>
 <text x="50" y="204" text-anchor="end">537</text>
+<line x1="60" x2="690" y1="62" y2="62" stroke="#e1e0d9"/>
+<text x="50" y="66" text-anchor="end">538</text>
 <text x="60" y="220">Dec 29, 2026</text>
-<circle cx="60.0" cy="200.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
-<text x="70.0" y="192.0" font-size="14" font-weight="600" fill="#0b0b0b">537</text>
+<text x="690" y="220" text-anchor="end">Dec 30, 2026</text>
+<polyline points="60.0,200.0 690.0,62.0" fill="none" stroke="#2a78d6" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="690.0" cy="62.0" r="5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="700.0" y="54.0" font-size="14" font-weight="600" fill="#0b0b0b">538</text>
 </svg>
